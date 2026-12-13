@@ -6,6 +6,9 @@ from DQN import dqn_modelling, dqn_summary
 from backtest import buy_and_hold
 from metric import evaluate_strategy, compare_strategies
 
+from pathlib import Path
+ROOT = Path(__file__).resolve().parent
+df = preprocessing(ROOT / "data" / "Historical_Data.csv")
 
 def main() -> None:
     df = preprocessing("Historical_Data.csv")
