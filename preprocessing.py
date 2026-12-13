@@ -1,14 +1,31 @@
 import pandas as pd
-import numpy as np
 
-def preprocessing(file_path):
+def preprocessing(file_path: str) -> pd.DataFrame:
+    """ Load NIFTY data and return the cleaned up version after sorting it by date """
+
     data = pd.read_csv(file_path)
-    column_list = ['Price', 'Open', 'High', 'Low']
+    data.rename(columns = {'Price':'Close', 'Vol.':'Volume'}, inplace = True)
 
-    data['Date'] = pd.to_datetime(data['Date'], errors = 'coerce')
+    column_list = ['Close', 'Open', 'High', 'Low']
+
+    data['Date'] = pd.to_datetime(data['Date'], errors = 'coerce', format = "%d-%m-%Y")
+
     for cols in column_list:
         data[cols] = data[cols].str.replace(",", "")
         data[cols] = pd.to_numeric(data[cols], errors= 'coerce')
 
-    cleaned_data = data
-    return cleaned_data
+    # Formatting Volume column correctly
+    data['Volume'] = data['Volume'].str.replace(r"M$","", regex = True)
+    data['Volume'] = pd.to_numeric(data['Volume'])*1e6
+
+    # Re-ordering columns
+    reordered_columns = ['Date', 'Open', 'High', 'Low', 'Close', 'Volume']
+    data = data[reordered_columns]
+
+    data = data.sort_values(by="Date").reset_index(drop=True)
+
+    # Assertions for double checking data
+    assert not data.isna().any().any(), "Parsing produced NaNs"
+    assert data["Date"].is_monotonic_increasing
+    
+    return data
