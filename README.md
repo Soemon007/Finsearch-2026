@@ -10,7 +10,7 @@
 
 We compare two long-only trading strategies on daily NIFTY 50 data from 2010 to 2019. One is a classical ARIMA forecaster. The other is a Double Dueling Deep Q-Network (D3QN) trained with reinforcement learning. Both trade through the same backtesting engine with identical costs and risk rules, and a buy-and-hold portfolio is the benchmark.
 
-This is version 2 of the project. Version 1 is the one submitted for the FinSearch 2026 certificate, and it remains in the repository's commit history. The [changelog](#changes-from-v1) explains what changed and why the v1 numbers no longer hold.
+This is version 2 of the project. Version 1 is the one submitted for the FinSearch 2026 certificate, and it remains in the repository's main branch. The [changelog](#changes-from-v1) explains what changed and why the v1 numbers no longer hold.
 
 ## Results
 
