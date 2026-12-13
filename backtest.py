@@ -1,213 +1,89 @@
 import pandas as pd
-import numpy as np
-
 
 def backtester(
     signals,
-    prices,
-    initial_cash=100000,
-    position_size=1.0,
-    transaction_cost=0.0001,
-    slippage=0.0002,
-    stop_loss=0.03,
-    take_profit=0.15
-):
-    """
-    Advanced trading strategy backtester.
-
-    Parameters
-    ----------
-    signals : array-like
-        1  = Buy
-        0  = Hold
-        -1 = Sell
-
-    prices : pandas Series
-        Market prices
-
-    initial_cash : float
-        Starting capital
-
-    position_size : float
-        Fraction of capital used per trade
-        1.0 = all capital
-
-    transaction_cost : float
-        Trading fee percentage
-
-    slippage : float
-        Price execution disadvantage
-
-    stop_loss : float
-        Exit loss percentage
-
-    take_profit : float
-        Exit profit percentage
-
-
-    Returns
-    -------
-    portfolio : DataFrame
-        Portfolio history
-
-    trades : DataFrame
-        Trade history
+    prices: pd.Series,
+    initial_cash: float = 100_000,
+    position_size: float = 1.0,
+    transaction_cost: float = 0.0001,
+    slippage: float = 0.0002,
+    stop_loss: float = 0.03,
+    take_profit: float = 0.15,
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """ 
+    Long-only backtester with costs, slippage, stop-loss and take-profit 
+    signals: 1 = Buy, 0 = Hold, -1 = Sell (exit to cash), one per price.
+    Returns (portfolio, trades) DataFrames.
     """
 
-    cash = initial_cash
-    shares = 0
+    signals = list(signals)
+    if len(signals) != len(prices):
+        raise ValueError(f"{len(signals)} signals for {len(prices)} prices")
 
+    # initialization
+    cash = float(initial_cash)
+    shares = 0.0
     entry_price = None
-
     portfolio_history = []
     trade_history = []
 
+    # actions
+    def record_trade(day, kind, price, qty):
+        trade_history.append({"Day": day, "Type": kind, "Price": price, "Shares": qty})
+
+    def sell_all(day, price, kind):
+        nonlocal cash, shares, entry_price
+        execution_price = price * (1 - slippage)
+        revenue = shares * execution_price
+        cash += revenue * (1 - transaction_cost)
+        record_trade(day, kind, execution_price, shares)
+        shares = 0.0
+        entry_price = None
 
     for i, (signal, price) in enumerate(zip(signals, prices)):
+        exited_today = False
 
-        current_value = cash + shares * price
-
-
-        # ---------------------------
-        # CHECK STOP LOSS / TAKE PROFIT
-        # ---------------------------
-
+        # Risk exits first
         if shares > 0:
-
             return_pct = (price - entry_price) / entry_price
-
-
             if return_pct <= -stop_loss:
-
-                execution_price = price * (1 - slippage)
-
-                cash += shares * execution_price * (
-                    1 - transaction_cost
-                )
-
-                trade_history.append({
-                    "Day": i,
-                    "Type": "STOP LOSS",
-                    "Price": execution_price,
-                    "Shares": shares
-                })
-
-                shares = 0
-                entry_price = None
-
-
+                sell_all(i, price, "STOP LOSS")
+                exited_today = True
             elif return_pct >= take_profit:
+                sell_all(i, price, "TAKE PROFIT")
+                exited_today = True
 
-                execution_price = price * (1 - slippage)
-
-                cash += shares * execution_price * (
-                    1 - transaction_cost
-                )
-
-                trade_history.append({
-                    "Day": i,
-                    "Type": "TAKE PROFIT",
-                    "Price": execution_price,
-                    "Shares": shares
-                })
-
-                shares = 0
-                entry_price = None
-
-
-
-        # ---------------------------
-        # BUY
-        # ---------------------------
-
-        if signal == 1 and shares == 0:
-
+        # Strategy signals
+        if signal == 1 and shares == 0 and not exited_today:
             execution_price = price * (1 + slippage)
-
-
             capital_used = cash * position_size
-
-
-            shares = capital_used / (execution_price*(1 + transaction_cost))
-
-
-            cost = shares * execution_price
-
-
-            fee = cost * transaction_cost
-
-
-            cash -= cost + fee
-
-
+            shares = capital_used / (execution_price * (1 + transaction_cost))
+            cash -= shares * execution_price * (1 + transaction_cost)
             entry_price = execution_price
-
-
-            trade_history.append({
-
-                "Day": i,
-                "Type": "BUY",
-                "Price": execution_price,
-                "Shares": shares
-
-            })
-
-
-        # ---------------------------
-        # SELL
-        # ---------------------------
+            record_trade(i, "BUY", execution_price, shares)
 
         elif signal == -1 and shares > 0:
-
-            execution_price = price * (1 - slippage)
-
-
-            revenue = shares * execution_price
-
-
-            fee = revenue * transaction_cost
-
-
-            cash += revenue - fee
-
-
-            trade_history.append({
-
-                "Day": i,
-                "Type": "SELL",
-                "Price": execution_price,
-                "Shares": shares
-
-            })
-
-
-            shares = 0
-            entry_price = None
-
-
-
-        # ---------------------------
-        # PORTFOLIO VALUE
-        # ---------------------------
-
-        portfolio_value = cash + shares * price
-
+            sell_all(i, price, "SELL")
 
         portfolio_history.append({
-
             "Day": i,
             "Price": price,
             "Signal": signal,
             "Cash": cash,
             "Shares": shares,
-            "PortfolioValue": portfolio_value
-
+            "PortfolioValue": cash + shares * price,
         })
-
-
     portfolio = pd.DataFrame(portfolio_history)
+    trades = pd.DataFrame(trade_history, columns=["Day", "Type", "Price", "Shares"])
 
-    trades = pd.DataFrame(trade_history)
+    return portfolio, trades
 
 
-    return portfolio
+def buy_and_hold(prices: pd.Series, **kwargs) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """ Benchmark: buy on day 0, hold to the end. Same costs, no stop-loss/take-profit """
+
+    signals = [1] + [0] * (len(prices) - 1)
+    kwargs.setdefault("stop_loss", float("inf"))
+    kwargs.setdefault("take_profit", float("inf"))
+
+    return backtester(signals, prices, **kwargs)
