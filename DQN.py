@@ -1,5 +1,7 @@
 import copy
+import os
 import random
+from collections import deque
 
 import numpy as np
 import pandas as pd
@@ -7,264 +9,248 @@ import matplotlib.pyplot as plt
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from collections import deque
 
 from backtest import backtester
+from metric import total_return, sharpe_ratio
 
-# ----------------------------------------------------------------------------
-# Setup & Global Constants
-# ----------------------------------------------------------------------------
+# Constants
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 SEEDS = [42, 7, 123, 2024, 2026]
-
-
-def set_seed(seed):
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-
-
-# Engineered stationary features, upgraded with a 50-day macro trend ratio
 STATE_FEATURES = [
-    'Price_SMA5_Ratio', 'SMA5_SMA20_Ratio', 'SMA20_SMA50_Ratio',
-    'Momentum_5', 'Momentum_10', 'Volatility_10', 'RSI_14', 'MACD_Hist_Rel', 'BB_PctB'
+    "Price_SMA5_Ratio", "SMA5_SMA20_Ratio", "SMA20_SMA50_Ratio",
+    "Momentum_5", "Momentum_10", "Volatility_10", "RSI_14", "MACD_Hist_Rel", "BB_PctB",
 ]
-STATE_DIM = len(STATE_FEATURES) + 1   # + Position flag
+STATE_DIM = len(STATE_FEATURES) + 1   # + position flag
 ACTION_DIM = 3                        # 0: Sell, 1: Hold, 2: Buy
+ACTION_TO_SIGNAL = {2: 1, 1: 0, 0: -1}
 
+# Trading rules: must match what the backtester uses (passed explicitly below)
+INITIAL_CASH = 100_000
 TRANSACTION_COST = 0.0001
 SLIPPAGE = 0.0002
+STOP_LOSS = 0.03
+TAKE_PROFIT = 0.15
 
-VAL_FRACTION = 0.15   # Last 15% of train split held out for validation checkpointing
-VOL_WINDOW = 10       # Window for downside volatility calculation
+VAL_FRACTION = 0.15   # last 15% of the train split, used for checkpoint selection
+VOL_WINDOW = 10       # window for the reward's downside volatility
+WHIPSAW_PENALTY = 0.001
+HOLD_MARGIN = 0.10    # at evaluation, act only if one Q-value beats the others by this much
 
 EPISODES = 150
 BATCH_SIZE = 64
-TAU = 0.005           # Soft update parameter for target network
+TAU = 0.005           # soft target update rate
 
-STATE_MEAN = None
-STATE_STD = None
+RESULTS_DIR = "results"
 
+def set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
 
-# ----------------------------------------------------------------------------
-# Feature Engineering
-# ----------------------------------------------------------------------------
-def build_feature_frame(prices):
-    """Turn raw price series into stationary features, including a 50-day trend."""
-    df = pd.DataFrame({'Price': prices.astype(np.float64)})
-    
-    sma5 = df['Price'].rolling(window=5).mean()
-    sma20 = df['Price'].rolling(window=20).mean()
-    sma50 = df['Price'].rolling(window=50).mean()
-    
-    df['Price_SMA5_Ratio'] = df['Price'] / sma5 - 1
-    df['SMA5_SMA20_Ratio'] = sma5 / sma20 - 1
-    df['SMA20_SMA50_Ratio'] = sma20 / sma50 - 1
-    
-    df['Momentum_5'] = df['Price'].pct_change(periods=5)
-    df['Momentum_10'] = df['Price'].pct_change(periods=10)
-    df['Volatility_10'] = df['Price'].pct_change().rolling(window=10).std()
+def run_backtest(signals, prices: pd.Series) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """ Backtest with exactly the same rules the training env uses """
 
-    # RSI(14) centered around 0 ([-1, 1] scale)
-    delta = df['Price'].diff()
-    avg_gain = delta.clip(lower=0).rolling(window=14).mean()
-    avg_loss = (-delta.clip(upper=0)).rolling(window=14).mean()
+    return backtester(
+        signals, prices,
+        initial_cash=INITIAL_CASH,
+        transaction_cost=TRANSACTION_COST,
+        slippage=SLIPPAGE,
+        stop_loss=STOP_LOSS,
+        take_profit=TAKE_PROFIT,
+    )
+
+# Features
+def build_feature_frame(prices: pd.Series) -> pd.DataFrame:
+    """ Stationary technical features from a price series. Uses only past data """
+
+    df = pd.DataFrame({"Price": prices.astype(np.float64)})
+
+    sma5 = df["Price"].rolling(5).mean()
+    sma20 = df["Price"].rolling(20).mean()
+    sma50 = df["Price"].rolling(50).mean()
+
+    df["Price_SMA5_Ratio"] = df["Price"] / sma5 - 1
+    df["SMA5_SMA20_Ratio"] = sma5 / sma20 - 1
+    df["SMA20_SMA50_Ratio"] = sma20 / sma50 - 1
+
+    df["Momentum_5"] = df["Price"].pct_change(5)
+    df["Momentum_10"] = df["Price"].pct_change(10)
+    df["Volatility_10"] = df["Price"].pct_change().rolling(10).std()
+
+    # RSI(14), rescaled to [-1, 1]
+    delta = df["Price"].diff()
+    avg_gain = delta.clip(lower=0).rolling(14).mean()
+    avg_loss = (-delta.clip(upper=0)).rolling(14).mean()
     rs = avg_gain / avg_loss.replace(0, np.nan)
-    rsi = 100 - (100 / (1 + rs))
-    df['RSI_14'] = (rsi.fillna(50.0) - 50.0) / 50.0
+    rsi = 100 - 100 / (1 + rs)
+    df["RSI_14"] = (rsi.fillna(50.0) - 50.0) / 50.0
 
-    # Price-relative MACD Histogram
-    ema12 = df['Price'].ewm(span=12, adjust=False).mean()
-    ema26 = df['Price'].ewm(span=26, adjust=False).mean()
+    # MACD histogram relative to price
+    ema12 = df["Price"].ewm(span=12, adjust=False).mean()
+    ema26 = df["Price"].ewm(span=26, adjust=False).mean()
     macd_line = ema12 - ema26
     signal_line = macd_line.ewm(span=9, adjust=False).mean()
-    df['MACD_Hist_Rel'] = (macd_line - signal_line) / df['Price']
+    df["MACD_Hist_Rel"] = (macd_line - signal_line) / df["Price"]
 
-    # Bollinger %B centered around 0
-    bb_std = df['Price'].rolling(window=20).std()
+    # Bollinger %B, centred on 0
+    bb_std = df["Price"].rolling(20).std()
     bb_upper = sma20 + 2 * bb_std
     bb_lower = sma20 - 2 * bb_std
     band_width = (bb_upper - bb_lower).replace(0, np.nan)
-    df['BB_PctB'] = ((df['Price'] - bb_lower) / band_width) - 0.5
+    df["BB_PctB"] = (df["Price"] - bb_lower) / band_width - 0.5
 
     return df
 
+def prepare_features(train_prices: pd.Series, test_prices: pd.Series):
+    """ Build inner-train / validation / test frames and normalisation stats (from inner-train only) """
 
-def _prepare_features(train_prices, test_prices):
-    """Build inner-train / validation / test feature frames without leakage."""
-    global STATE_MEAN, STATE_STD
-
-    full_prices = pd.concat([train_prices, test_prices])
-    full_prices = full_prices[~full_prices.index.duplicated(keep='first')].sort_index()
-
+    full_prices = pd.concat([train_prices, test_prices]).sort_index()
     full_features = build_feature_frame(full_prices).dropna()
-    for col in STATE_FEATURES:
-        full_features[col] = full_features[col].astype(np.float32)
+    full_features[STATE_FEATURES] = full_features[STATE_FEATURES].astype(np.float32)
 
-    train_features_df = full_features.loc[full_features.index.isin(train_prices.index)].reset_index(drop=True)
-    test_features_df = full_features.loc[full_features.index.isin(test_prices.index)].reset_index(drop=True)
+    train_df = full_features[full_features.index.isin(train_prices.index)]
+    test_df = full_features[full_features.index.isin(test_prices.index)]
+    assert len(test_df) == len(test_prices), "Test features must cover every test day"
 
-    val_split_idx = int(len(train_features_df) * (1 - VAL_FRACTION))
-    inner_train_features_df = train_features_df.iloc[:val_split_idx].reset_index(drop=True)
-    val_features_df = train_features_df.iloc[val_split_idx:].reset_index(drop=True)
+    val_split = int(len(train_df) * (1 - VAL_FRACTION))
+    inner_train_df = train_df.iloc[:val_split]
+    val_df = train_df.iloc[val_split:]
 
-    print(f"Inner-train rows: {len(inner_train_features_df)} | Validation rows: {len(val_features_df)} "
-          f"| Test rows: {len(test_features_df)}")
+    mean = inner_train_df[STATE_FEATURES].mean().values.astype(np.float32)
+    std = inner_train_df[STATE_FEATURES].std().replace(0, 1e-6).values.astype(np.float32)
 
-    train_stats_df = inner_train_features_df[STATE_FEATURES].astype(np.float64)
-    STATE_MEAN = train_stats_df.mean().values.astype(np.float32)
-    STATE_STD = train_stats_df.std().replace(0, 1e-6).values.astype(np.float32)
+    print(f"Inner-train rows: {len(inner_train_df)} | Validation rows: {len(val_df)} "
+          f"| Test rows: {len(test_df)}")
+    
+    return inner_train_df, val_df, test_df, mean, std
 
-    return inner_train_features_df, val_features_df, test_features_df
-
-
-# ----------------------------------------------------------------------------
-# Environment (Fast, Sortino Reward, Whipsaw Penalty, Correct Share Math)
-# ----------------------------------------------------------------------------
+# Environment (same trading rules as backtest.py)
 class StockTradingEnv:
-    def __init__(self, dataframe, initial_balance=100000,
-                 transaction_cost=TRANSACTION_COST, slippage=SLIPPAGE,
-                 vol_window=VOL_WINDOW):
+
+    def __init__(self, dataframe: pd.DataFrame, mean: np.ndarray, std: np.ndarray):
         self.df = dataframe.reset_index(drop=True)
-        self.initial_balance = initial_balance
-        self.state_features = STATE_FEATURES
-        self.transaction_cost = transaction_cost
-        self.slippage = slippage
-        self.vol_window = vol_window
+        self.mean = mean
+        self.std = std
         self.reset()
 
-    def reset(self):
+    def reset(self) -> np.ndarray:
         self.current_step = 0
-        self.balance = self.initial_balance
-        self.shares_held = 0
-        self.prev_action = 1  # Default to Hold
-        self.net_worth = self.initial_balance
-        self.returns_history = deque(maxlen=self.vol_window)
+        self.balance = float(INITIAL_CASH)
+        self.shares_held = 0.0
+        self.entry_price = None
+        self.prev_action = 1
+        self.net_worth = float(INITIAL_CASH)
+        self.returns_history = deque(maxlen=VOL_WINDOW)
         return self._get_state()
 
-    def _get_state(self):
-        raw = self.df.loc[self.current_step, self.state_features].values.astype(np.float32)
-        norm = (raw - STATE_MEAN) / STATE_STD
+    def _get_state(self) -> np.ndarray:
+        raw = self.df.loc[self.current_step, STATE_FEATURES].values.astype(np.float32)
+        norm = (raw - self.mean) / self.std
         position_flag = np.float32(1.0 if self.shares_held > 0 else 0.0)
-        return np.concatenate([norm.astype(np.float32), [position_flag]]).astype(np.float32)
+        return np.append(norm, position_flag).astype(np.float32)
 
-    def step(self, action):
-        current_price = self.df.loc[self.current_step, 'Price']
+    def _sell_all(self, price: float) -> None:
+        execution_price = price * (1 - SLIPPAGE)
+        self.balance += self.shares_held * execution_price * (1 - TRANSACTION_COST)
+        self.shares_held = 0.0
+        self.entry_price = None
 
-        # 2: Buy, 0: Sell, 1: Hold
-        if action == 2 and self.shares_held == 0:
-            if self.balance > 0:
-                execution_price = current_price * (1 + self.slippage)
-                # Fixed math: divide by (price * fee_multiplier) to prevent accidental cash overdraft
-                shares_bought = self.balance / (execution_price * (1 + self.transaction_cost))
-                cost = shares_bought * execution_price
-                fee = cost * self.transaction_cost
-                self.balance -= (cost + fee)
-                self.shares_held += shares_bought
-                
+    def step(self, action: int):
+        price = self.df.loc[self.current_step, "Price"]
+
+        # 1) Risk exits first
+        exited = False
+        if self.shares_held > 0:
+            r = (price - self.entry_price) / self.entry_price
+            if r <= -STOP_LOSS or r >= TAKE_PROFIT:
+                self._sell_all(price)
+                exited = True
+
+        # 2) Agent action (2: Buy, 1: Hold, 0: Sell)
+        if action == 2 and self.shares_held == 0 and not exited:
+            execution_price = price * (1 + SLIPPAGE)
+            self.shares_held = self.balance / (execution_price * (1 + TRANSACTION_COST))
+            self.balance -= self.shares_held * execution_price * (1 + TRANSACTION_COST)
+            self.entry_price = execution_price
         elif action == 0 and self.shares_held > 0:
-            execution_price = current_price * (1 - self.slippage)
-            revenue = self.shares_held * execution_price
-            fee = revenue * self.transaction_cost
-            self.balance += (revenue - fee)
-            self.shares_held = 0
+            self._sell_all(price)
 
+        # 3) Move to next day, mark to market
         self.current_step += 1
         done = self.current_step >= len(self.df) - 1
 
-        next_price = self.df.loc[self.current_step, 'Price']
-        new_net_worth = self.balance + (self.shares_held * next_price)
-
+        next_price = self.df.loc[self.current_step, "Price"]
+        new_net_worth = self.balance + self.shares_held * next_price
         pct_return = (new_net_worth - self.net_worth) / (self.net_worth + 1e-8)
         self.returns_history.append(pct_return)
 
-        # Sortino scaling: isolate negative returns for downside volatility
-        downside_returns = [r for r in self.returns_history if r < 0]
-        if len(downside_returns) >= 3:
-            downside_vol = float(np.std(downside_returns))
-        else:
-            downside_vol = 0.01
+        # Reward: return scaled by recent downside volatility, minus whipsaw penalty
+        downside = [r for r in self.returns_history if r < 0]
+        downside_vol = float(np.std(downside)) if len(downside) >= 3 else 0.01
         downside_vol = max(downside_vol, 1e-4)
 
-        # Whipsaw penalty: discourage erratic flipping between Buy and Sell
-        whipsaw_penalty = 0.0
-        if action != self.prev_action and action != 1 and self.prev_action != 1:
-            whipsaw_penalty = 0.001  
+        whipsaw = WHIPSAW_PENALTY if (action != self.prev_action and 1 not in (action, self.prev_action)) else 0.0
         self.prev_action = action
 
-        # Reward positive breakouts; penalize downside drift and whipsaws
-        reward = float(np.clip((pct_return / downside_vol) - whipsaw_penalty, -5.0, 5.0))
+        reward = float(np.clip(pct_return / downside_vol - whipsaw, -5.0, 5.0))
 
         self.net_worth = new_net_worth
-        next_state = self._get_state() if not done else None
-
+        next_state = None if done else self._get_state()
+        
         return next_state, reward, done
 
-
-# ----------------------------------------------------------------------------
-# Dueling Q-Network (Fast 64-Node Architecture)
-# ----------------------------------------------------------------------------
+# Network, replay buffer, agent
 class DuelingQNetwork(nn.Module):
-    def __init__(self, state_dim, action_dim, hidden_dim=64):
-        super(DuelingQNetwork, self).__init__()
-        self.feature_layer = nn.Sequential(
-            nn.Linear(state_dim, hidden_dim),
-            nn.ReLU()
-        )
-        self.value_stream = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, 1)
-        )
-        self.advantage_stream = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, action_dim)
-        )
 
-    def forward(self, x):
+    def __init__(self, state_dim: int, action_dim: int, hidden_dim: int = 64):
+
+        super().__init__()
+        self.feature_layer = nn.Sequential(nn.Linear(state_dim, hidden_dim), nn.ReLU())
+        self.value_stream = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim), nn.ReLU(), nn.Linear(hidden_dim, 1))
+        self.advantage_stream = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim), nn.ReLU(), nn.Linear(hidden_dim, action_dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+
         features = self.feature_layer(x)
         values = self.value_stream(features)
         advantages = self.advantage_stream(features)
-        
-        # Mean-centered aggregation for stability and identifiability
-        q_values = values + (advantages - advantages.mean(dim=1, keepdim=True))
-        return q_values
 
+        return values + advantages - advantages.mean(dim=1, keepdim=True)
 
-# ----------------------------------------------------------------------------
-# Replay Buffer
-# ----------------------------------------------------------------------------
 class ReplayBuffer:
-    def __init__(self, capacity=20000):
+
+    def __init__(self, capacity: int = 20_000):
         self.buffer = deque(maxlen=capacity)
 
-    def push(self, state, action, reward, next_state, done):
+    def push(self, state, action, reward, next_state, done) -> None:
         self.buffer.append((state, action, reward, next_state, done))
 
-    def sample(self, batch_size):
+    def sample(self, batch_size: int):
         state, action, reward, next_state, done = zip(*random.sample(self.buffer, batch_size))
+
         return (
             np.array(state, dtype=np.float32),
             np.array(action, dtype=np.int64),
             np.array(reward, dtype=np.float32),
             np.array(next_state, dtype=np.float32),
-            np.array(done, dtype=np.float32)
+            np.array(done, dtype=np.float32),
         )
 
-    def __len__(self):
+    def __len__(self) -> int:
+
         return len(self.buffer)
 
 
-# ----------------------------------------------------------------------------
-# DQN Agent (Double Dueling with Fast Continuous Soft Updates)
-# ----------------------------------------------------------------------------
 class DQNAgent:
-    def __init__(self, state_dim, action_dim, lr=5e-4, gamma=0.99,
-                 epsilon=1.0, epsilon_decay=0.97, epsilon_min=0.02,
-                 min_replay_size=1000, hidden_dim=64, tau=TAU):
-        self.state_dim = state_dim
+
+    def __init__(self, state_dim: int = STATE_DIM, action_dim: int = ACTION_DIM,
+                 lr: float = 5e-4, gamma: float = 0.99,
+                 epsilon: float = 1.0, epsilon_decay: float = 0.97, epsilon_min: float = 0.02,
+                 min_replay_size: int = 1000, hidden_dim: int = 64, tau: float = TAU):
         self.action_dim = action_dim
         self.gamma = gamma
         self.epsilon = epsilon
@@ -273,8 +259,8 @@ class DQNAgent:
         self.min_replay_size = min_replay_size
         self.tau = tau
 
-        self.policy_net = DuelingQNetwork(state_dim, action_dim, hidden_dim=hidden_dim).to(device)
-        self.target_net = DuelingQNetwork(state_dim, action_dim, hidden_dim=hidden_dim).to(device)
+        self.policy_net = DuelingQNetwork(state_dim, action_dim, hidden_dim).to(device)
+        self.target_net = DuelingQNetwork(state_dim, action_dim, hidden_dim).to(device)
         self.target_net.load_state_dict(self.policy_net.state_dict())
         self.target_net.eval()
 
@@ -282,224 +268,193 @@ class DQNAgent:
         self.loss_fn = nn.SmoothL1Loss()
         self.memory = ReplayBuffer()
 
-    def select_action(self, state):
+    def select_action(self, state: np.ndarray) -> int:
+        """ Epsilon-greedy action for training """
+
         if random.random() < self.epsilon:
             return random.randint(0, self.action_dim - 1)
-
-        state_t = torch.FloatTensor(state).unsqueeze(0).to(device)
+        state_t = torch.as_tensor(state, device=device).unsqueeze(0)
         with torch.no_grad():
-            q_values = self.policy_net(state_t)
-        return torch.argmax(q_values, dim=1).item()
+            return int(self.policy_net(state_t).argmax(dim=1).item())
 
-    def train_step(self, batch_size=64):
+    def train_step(self, batch_size: int = BATCH_SIZE) -> None:
+
         if len(self.memory) < max(batch_size, self.min_replay_size):
             return
 
         states, actions, rewards, next_states, dones = self.memory.sample(batch_size)
-
-        states_t = torch.FloatTensor(states).to(device)
-        actions_t = torch.LongTensor(actions).unsqueeze(1).to(device)
-        rewards_t = torch.FloatTensor(rewards).unsqueeze(1).to(device)
-        next_states_t = torch.FloatTensor(next_states).to(device)
-        dones_t = torch.FloatTensor(dones).unsqueeze(1).to(device)
+        states_t = torch.as_tensor(states, device=device)
+        actions_t = torch.as_tensor(actions, device=device).unsqueeze(1)
+        rewards_t = torch.as_tensor(rewards, device=device).unsqueeze(1)
+        next_states_t = torch.as_tensor(next_states, device=device)
+        dones_t = torch.as_tensor(dones, device=device).unsqueeze(1)
 
         q_values = self.policy_net(states_t).gather(1, actions_t)
 
         with torch.no_grad():
-            # Double DQN: Policy net selects action, Target net evaluates value
-            best_next_actions = self.policy_net(next_states_t).argmax(dim=1, keepdim=True)
-            max_next_q = self.target_net(next_states_t).gather(1, best_next_actions)
-            target_q = rewards_t + (1 - dones_t) * self.gamma * max_next_q
+            # Double DQN: policy net picks the action, target net evaluates it
+            best_next = self.policy_net(next_states_t).argmax(dim=1, keepdim=True)
+            next_q = self.target_net(next_states_t).gather(1, best_next)
+            target_q = rewards_t + (1 - dones_t) * self.gamma * next_q
 
         loss = self.loss_fn(q_values, target_q)
-
         self.optimizer.zero_grad()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(self.policy_net.parameters(), max_norm=5.0)
         self.optimizer.step()
 
-        # Polak-Ruppert continuous soft update (replaces slow episodic hard updates)
-        for target_param, policy_param in zip(self.target_net.parameters(), self.policy_net.parameters()):
-            target_param.data.copy_(self.tau * policy_param.data + (1.0 - self.tau) * target_param.data)
+        # Soft target update
+        with torch.no_grad():
+            for t_param, p_param in zip(self.target_net.parameters(), self.policy_net.parameters()):
+                t_param.mul_(1 - self.tau).add_(self.tau * p_param)
 
-    def update_epsilon(self):
+    def update_epsilon(self) -> None:
         self.epsilon = max(self.epsilon_min, self.epsilon * self.epsilon_decay)
 
+# Evaluation helpers
+def greedy_action(agent: DQNAgent, state: np.ndarray) -> int:
+    """ Evaluation policy: act only when one Q-value beats the others by HOLD_MARGIN, else hold """
 
-def evaluate_greedy(agent, env):
-    """Run one full greedy (epsilon=0) pass and return the ending net worth."""
-    state = env.reset()
-    done = False
-    agent.policy_net.eval()
+    state_t = torch.as_tensor(state, device=device).unsqueeze(0)
     with torch.no_grad():
-        while not done:
-            state_t = torch.FloatTensor(state).unsqueeze(0).to(device)
-            q_values = agent.policy_net(state_t).squeeze(0)
+        sell_q, hold_q, buy_q = agent.policy_net(state_t).squeeze(0).tolist()
+    if buy_q > max(sell_q, hold_q) + HOLD_MARGIN:
+        return 2
+    if sell_q > max(buy_q, hold_q) + HOLD_MARGIN:
+        return 0
+    
+    return 1
 
-            sell_q = q_values[0].item()
-            hold_q = q_values[1].item()
-            buy_q  = q_values[2].item()
+def run_policy(agent: DQNAgent, env: StockTradingEnv) -> list[int]:
+    """ Greedy pass over the env. Returns one signal per day (last day padded with Hold) """
 
-            THRESHOLD = 0.10
-
-            if buy_q > max(sell_q, hold_q) + THRESHOLD:
-                action = 2
-            elif sell_q > max(buy_q, hold_q) + THRESHOLD:
-                action = 0
-            else:
-                action = 1
-            state, _, done = env.step(action)
+    agent.policy_net.eval()
+    state, done, actions = env.reset(), False, []
+    while not done:
+        action = greedy_action(agent, state)
+        actions.append(action)
+        state, _, done = env.step(action)
     agent.policy_net.train()
-    return env.net_worth
 
+    return [ACTION_TO_SIGNAL[a] for a in actions] + [0]
 
-def train_one_seed(seed, inner_train_features_df, val_features_df, verbose=True):
+def agent_from_weights(weights) -> DQNAgent:
+
+    agent = DQNAgent()
+    agent.policy_net.load_state_dict(weights)
+
+    return agent
+
+# Training
+def train_one_seed(seed: int, inner_train_df, val_df, mean, std, verbose: bool = True):
+
     set_seed(seed)
+    train_env = StockTradingEnv(inner_train_df, mean, std)
+    val_env = StockTradingEnv(val_df, mean, std)
+    agent = DQNAgent()
 
-    train_env = StockTradingEnv(inner_train_features_df, initial_balance=100000)
-    val_env = StockTradingEnv(val_features_df, initial_balance=100000)
-
-    agent = DQNAgent(state_dim=STATE_DIM, action_dim=ACTION_DIM)
-
-    best_val_net_worth = -np.inf
+    best_val = -np.inf
     best_weights = copy.deepcopy(agent.policy_net.state_dict())
-    net_worth_history = []
+    history = []
 
     for episode in range(1, EPISODES + 1):
-        state = train_env.reset()
-        done = False
-
+        state, done = train_env.reset(), False
         while not done:
             action = agent.select_action(state)
             next_state, reward, done = train_env.step(action)
-
             if done:
-                next_state = state
-
+                next_state = state   # placeholder; ignored because done=1
             agent.memory.push(state, action, reward, next_state, done)
-            agent.train_step(BATCH_SIZE)
-
+            agent.train_step()
             state = next_state
 
         agent.update_epsilon()
-        net_worth_history.append(train_env.net_worth)
+        history.append(train_env.net_worth)
 
-        val_net_worth = evaluate_greedy(agent, val_env)
-        if val_net_worth > best_val_net_worth:
-            best_val_net_worth = val_net_worth
+        run_policy(agent, val_env)
+        val_net_worth = val_env.net_worth   # env uses the same rules as the backtester
+        if val_net_worth > best_val:
+            best_val = val_net_worth
             best_weights = copy.deepcopy(agent.policy_net.state_dict())
 
         if verbose and episode % 10 == 0:
             print(f"  [seed {seed}] Episode {episode:03d}/{EPISODES} | "
-                  f"Train net worth: Rs.{train_env.net_worth:,.2f} | "
-                  f"Val net worth: Rs.{val_net_worth:,.2f} | "
-                  f"Epsilon: {agent.epsilon:.4f}")
+                  f"Train: Rs.{train_env.net_worth:,.0f} | Val: Rs.{val_net_worth:,.0f} | "
+                  f"Epsilon: {agent.epsilon:.3f}")
 
-    return best_weights, best_val_net_worth, net_worth_history
+    return best_weights, best_val, history
 
+# Public entry points (called from main.py)
+def dqn_modelling(train_prices: pd.Series, test_prices: pd.Series):
+    """ Train one D3QN per seed, backtest every seed on test, and pick the best-on-validation seed """
 
-# ----------------------------------------------------------------------------
-# Public Entry Points (Called from main.py)
-# ----------------------------------------------------------------------------
-def DQN_modelling(train_prices, test_prices):
-    """Train D3QN across multiple seeds and backtest best policy on test split."""
-    inner_train_features_df, val_features_df, test_features_df = _prepare_features(train_prices, test_prices)
-
-    print("Starting Double Dueling DQN Model Training across seeds", SEEDS, "...")
+    inner_train_df, val_df, test_df, mean, std = prepare_features(train_prices, test_prices)
+    test_env = StockTradingEnv(test_df, mean, std)
 
     seed_results = []
-    best_overall = {"val_net_worth": -np.inf}
+    best = None
 
     for seed in SEEDS:
         print(f"\n=== Training seed {seed} ===")
-        weights, val_net_worth, history = train_one_seed(seed, inner_train_features_df, val_features_df)
-        seed_results.append((seed, val_net_worth))
-        print(f"Seed {seed} finished | Best validation net worth: Rs.{val_net_worth:,.2f}")
+        weights, val_net_worth, history = train_one_seed(seed, inner_train_df, val_df, mean, std)
 
-        if val_net_worth > best_overall["val_net_worth"]:
-            best_overall = {
-                "seed": seed,
-                "weights": weights,
-                "val_net_worth": val_net_worth,
-                "history": history,
-            }
+        signals = run_policy(agent_from_weights(weights), test_env)
+        portfolio, trades = run_backtest(signals, test_prices)
 
-    val_net_worths = np.array([v for _, v in seed_results], dtype=np.float64)
-    print("\nTraining Complete across all seeds!")
-    print(f"Validation net worth by seed: {seed_results}")
-    print(f"Validation net worth mean: Rs.{val_net_worths.mean():,.2f} | std: Rs.{val_net_worths.std():,.2f}")
-    print(f"Selected seed {best_overall['seed']} (best on validation, Rs.{best_overall['val_net_worth']:,.2f}) for final test evaluation.")
+        result = {
+            "seed": seed,
+            "val_net_worth": val_net_worth,
+            "test_return": total_return(portfolio),
+            "test_sharpe": sharpe_ratio(portfolio),
+            "portfolio": portfolio,
+            "trades": trades,
+            "history": history,
+        }
+        seed_results.append(result)
+        print(f"Seed {seed} | Val: Rs.{val_net_worth:,.0f} | "
+              f"Test return: {result['test_return']:.2%} | Test Sharpe: {result['test_sharpe']:.3f}")
 
-    agent = DQNAgent(state_dim=STATE_DIM, action_dim=ACTION_DIM)
-    agent.policy_net.load_state_dict(best_overall["weights"])
-    agent.policy_net.eval()
+        if best is None or val_net_worth > best["val_net_worth"]:
+            best = result
 
-    test_env = StockTradingEnv(test_features_df, initial_balance=100000)
-    state = test_env.reset()
-    done = False
-    actions = []
+    print(f"\nSelected seed {best['seed']} (best on validation) for the headline result.")
 
-    print("\nRunning Trained Agent on the TEST split to generate actions...")
+    return best["portfolio"], best["trades"], best, seed_results
 
-    while not done:
-        state_t = torch.FloatTensor(state).unsqueeze(0).to(device)
-        with torch.no_grad():
-            q_values = agent.policy_net(state_t).squeeze(0)
+def dqn_summary(seed_results: list[dict], best: dict) -> None:
+    """ Print per-seed and aggregate test results, plot, and save to results/ """
+    
+    returns = np.array([r["test_return"] for r in seed_results])
+    sharpes = np.array([r["test_sharpe"] for r in seed_results])
 
-            sell_q = q_values[0].item()
-            hold_q = q_values[1].item()
-            buy_q  = q_values[2].item()
+    print("\nD3QN test results by seed:")
+    for r in seed_results:
+        print(f"  seed {r['seed']:>4}: return {r['test_return']:7.2%} | Sharpe {r['test_sharpe']:6.3f}")
+    print(f"  mean ± std : return {returns.mean():.2%} ± {returns.std():.2%} | "
+          f"Sharpe {sharpes.mean():.3f} ± {sharpes.std():.3f}")
 
-            THRESHOLD = 0.10
-
-            if buy_q > max(sell_q, hold_q) + THRESHOLD:
-                action = 2
-            elif sell_q > max(buy_q, hold_q) + THRESHOLD:
-                action = 0
-            else:
-                action = 1
-
-        actions.append(action)
-        state, reward, done = test_env.step(action)
-
-    print(f"Collected {len(actions)} actions successfully!")
-    print(f"Ending Test Portfolio Net Worth (internal env, for reference): Rs.{test_env.net_worth:,.2f}")
-
-    mapping = {2: 1, 1: 0, 0: -1}
-    signals = [mapping[a] for a in actions]
-
-    # Uses your standalone backtest.py defaults untouched
-    dqn_portfolio = backtester(signals, test_prices)
-
-    return dqn_portfolio, best_overall, seed_results
-
-
-def DQN_summary(dqn_portfolio, best_overall=None, seed_results=None):
-    """Print, plot, and save D3QN results."""
-    print(dqn_portfolio.head())
-
-    if seed_results is not None:
-        print(f"Validation net worth by seed: {seed_results}")
-
-    if best_overall is not None:
-        plt.figure(figsize=(10, 5))
-        plt.plot(best_overall["history"],
-                  label=f"D3QN Portfolio Value (Train, seed {best_overall['seed']})", color="green")
-        plt.axhline(y=100000, color="r", linestyle="--", label="Initial Balance (Rs.100,000)")
-        plt.title("Portfolio Net Worth Progress Across Training Episodes (Winning Seed)")
-        plt.xlabel("Episodes")
-        plt.ylabel("Portfolio Value (Rs.)")
-        plt.legend()
-        plt.grid(True)
-        plt.show()
-
-    plt.figure(figsize=(12, 6))
-    plt.plot(dqn_portfolio["PortfolioValue"])
-    plt.title("Double Dueling DQN (D3QN) Portfolio Value")
-    plt.xlabel("Trading Day")
-    plt.ylabel("Portfolio Value")
+    plt.figure(figsize=(10, 5))
+    plt.plot(best["history"], color="green", label=f"Train net worth (seed {best['seed']})")
+    plt.axhline(INITIAL_CASH, color="r", linestyle="--", label="Initial cash")
+    plt.title("D3QN Net Worth per Training Episode")
+    plt.xlabel("Episode")
+    plt.ylabel("Portfolio Value (Rs.)")
+    plt.legend()
     plt.grid(True)
     plt.show()
 
-    dqn_portfolio.to_csv("dqn_portfolio.csv", index=False)
-    print("\nSaved backtested results to dqn_portfolio.csv")
+    plt.figure(figsize=(12, 6))
+    for r in seed_results:
+        plt.plot(r["portfolio"]["PortfolioValue"], alpha=0.4, label=f"seed {r['seed']}")
+    plt.plot(best["portfolio"]["PortfolioValue"], color="black", linewidth=2, label="selected")
+    plt.title("D3QN Test Portfolio Value (all seeds)")
+    plt.xlabel("Trading Day")
+    plt.ylabel("Portfolio Value (Rs.)")
+    plt.legend()
+    plt.grid(True)
+    plt.show()
+
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+    best["portfolio"].to_csv(os.path.join(RESULTS_DIR, "dqn_portfolio.csv"), index=False)
+    best["trades"].to_csv(os.path.join(RESULTS_DIR, "dqn_trades.csv"), index=False)
+    print(f"\nSaved results to {RESULTS_DIR}/")
